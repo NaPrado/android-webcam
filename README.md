@@ -21,6 +21,8 @@ Celular (Android)                          PC (Windows 11)
    - Elegí **WiFi** (escribí la IP del celular) o **USB (adb)** y tocá **Conectar**.
 3. En Zoom/Teams/Meet elegí la cámara **"Phone Webcam"**.
 
+Probada en **Discord** y **WhatsApp Web**.
+
 La cámara virtual existe mientras `PhoneWebcam.exe` está abierto. Si el celular se desconecta, la
 cámara muestra barras de color y la app reintenta conectarse sola.
 
