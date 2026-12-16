@@ -1,0 +1,23 @@
+# Salidas de build
+dist/
+windows/vcam/build/
+windows/app/bin/
+windows/app/obj/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.kotlin/
+*.apk
+*.keystore
+*.jks
+
+# IDEs / sistema
+.idea/
+.vs/
+*.iml
+*.user
+.DS_Store
+Thumbs.db

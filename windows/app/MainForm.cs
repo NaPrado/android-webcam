@@ -1,0 +1,391 @@
+using System.Drawing;
+using System.Drawing.Drawing2D;
+
+namespace PhoneWebcam;
+
+internal sealed class MainForm : Form
+{
+    private readonly Settings _settings = Settings.Load();
+    private readonly FrameProcessor _processor = new();
+    private readonly SharedFrameWriter _writer = new();
+    private PhoneClient? _client;
+
+    // UI
+    private readonly Label _vcamStatus = new() { AutoSize = true, MaximumSize = new Size(300, 0) };
+    private readonly Button _installButton = new() { AutoSize = true };
+    private readonly LinkLabel _uninstallLink = new() { Text = "Desinstalar camara virtual", AutoSize = true };
+    private readonly RadioButton _wifiRadio = new() { Text = "WiFi", AutoSize = true };
+    private readonly RadioButton _usbRadio = new() { Text = "USB (adb)", AutoSize = true };
+    private readonly TextBox _hostBox = new() { Width = 150, PlaceholderText = "IP del celular" };
+    private readonly NumericUpDown _portBox = new() { Minimum = 1, Maximum = 65535, Width = 70 };
+    private readonly Button _connectButton = new() { Text = "Conectar", AutoSize = true, MinimumSize = new Size(120, 32) };
+    private readonly Label _connStatus = new() { AutoSize = true, MaximumSize = new Size(300, 0), Text = "Desconectado" };
+    private readonly CheckBox _mirrorBox = new() { Text = "Espejar horizontalmente", AutoSize = true };
+    private readonly CheckBox _fillBox = new() { Text = "Recortar para llenar 16:9", AutoSize = true };
+    private readonly ComboBox _rotationBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 80 };
+    private readonly Label _stats = new() { AutoSize = true, ForeColor = SystemColors.GrayText };
+    private readonly PictureBox _preview = new()
+    {
+        Dock = DockStyle.Fill,
+        SizeMode = PictureBoxSizeMode.Zoom,
+        BackColor = Color.FromArgb(24, 24, 24),
+    };
+
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private int _framesThisSecond;
+    private int _previewPending;
+    private string? _lastError;
+
+    public MainForm()
+    {
+        Text = "Phone Webcam";
+        ClientSize = new Size(1040, 560);
+        MinimumSize = new Size(800, 480);
+        StartPosition = FormStartPosition.CenterScreen;
+        Font = new Font("Segoe UI", 9.5f);
+        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch { }
+
+        BuildLayout();
+        LoadSettingsIntoUi();
+
+        _installButton.Click += (_, _) => InstallOrUpdate();
+        _uninstallLink.LinkClicked += (_, _) => Uninstall();
+        _connectButton.Click += (_, _) => ToggleConnection();
+        _wifiRadio.CheckedChanged += (_, _) => UpdateModeUi();
+        _mirrorBox.CheckedChanged += (_, _) => _processor.Mirror = _mirrorBox.Checked;
+        _fillBox.CheckedChanged += (_, _) => _processor.Fill = _fillBox.Checked;
+        _rotationBox.SelectedIndexChanged += (_, _) => _processor.ExtraRotation = _rotationBox.SelectedIndex * 90;
+        _timer.Tick += (_, _) => OnTick();
+        _timer.Start();
+
+        Shown += (_, _) => InitVirtualCamera();
+        FormClosing += (_, _) => Shutdown();
+    }
+
+    private void BuildLayout()
+    {
+        var side = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Left,
+            Width = 330,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoScroll = true,
+            Padding = new Padding(12),
+        };
+
+        var vcamGroup = Group("Camara virtual");
+        vcamGroup.Controls.Add(_vcamStatus);
+        vcamGroup.Controls.Add(_installButton);
+        vcamGroup.Controls.Add(_uninstallLink);
+
+        var connGroup = Group("Conexion con el celular");
+        var modeRow = Row();
+        modeRow.Controls.Add(_wifiRadio);
+        modeRow.Controls.Add(_usbRadio);
+        connGroup.Controls.Add(modeRow);
+        var hostRow = Row();
+        hostRow.Controls.Add(_hostBox);
+        hostRow.Controls.Add(new Label { Text = ":", AutoSize = true, Margin = new Padding(0, 6, 0, 0) });
+        hostRow.Controls.Add(_portBox);
+        connGroup.Controls.Add(hostRow);
+        connGroup.Controls.Add(_connectButton);
+        connGroup.Controls.Add(_connStatus);
+
+        var imgGroup = Group("Imagen");
+        imgGroup.Controls.Add(_mirrorBox);
+        imgGroup.Controls.Add(_fillBox);
+        var rotRow = Row();
+        rotRow.Controls.Add(new Label { Text = "Rotacion extra:", AutoSize = true, Margin = new Padding(0, 6, 6, 0) });
+        _rotationBox.Items.AddRange(["0°", "90°", "180°", "270°"]);
+        rotRow.Controls.Add(_rotationBox);
+        imgGroup.Controls.Add(rotRow);
+
+        side.Controls.Add(vcamGroup);
+        side.Controls.Add(connGroup);
+        side.Controls.Add(imgGroup);
+        side.Controls.Add(_stats);
+
+        Controls.Add(_preview);
+        Controls.Add(side);
+    }
+
+    private static FlowLayoutPanel Group(string title)
+    {
+        var panel = new FlowLayoutPanel
+        {
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = new Padding(0, 0, 0, 14),
+            MinimumSize = new Size(300, 0),
+        };
+        panel.Controls.Add(new Label
+        {
+            Text = title,
+            AutoSize = true,
+            Font = new Font("Segoe UI Semibold", 10.5f),
+            Margin = new Padding(0, 0, 0, 6),
+        });
+        return panel;
+    }
+
+    private static FlowLayoutPanel Row() => new()
+    {
+        FlowDirection = FlowDirection.LeftToRight,
+        WrapContents = false,
+        AutoSize = true,
+        Margin = new Padding(0, 0, 0, 6),
+    };
+
+    private void LoadSettingsIntoUi()
+    {
+        _hostBox.Text = _settings.Host;
+        _portBox.Value = Math.Clamp(_settings.Port, 1, 65535);
+        _usbRadio.Checked = _settings.UseUsb;
+        _wifiRadio.Checked = !_settings.UseUsb;
+        _mirrorBox.Checked = _settings.Mirror;
+        _fillBox.Checked = _settings.Fill;
+        _rotationBox.SelectedIndex = Math.Clamp(_settings.ExtraRotation / 90, 0, 3);
+        _processor.Mirror = _settings.Mirror;
+        _processor.Fill = _settings.Fill;
+        _processor.ExtraRotation = _rotationBox.SelectedIndex * 90;
+        UpdateModeUi();
+    }
+
+    private void SaveSettings()
+    {
+        _settings.Host = _hostBox.Text.Trim();
+        _settings.Port = (int)_portBox.Value;
+        _settings.UseUsb = _usbRadio.Checked;
+        _settings.Mirror = _mirrorBox.Checked;
+        _settings.Fill = _fillBox.Checked;
+        _settings.ExtraRotation = _rotationBox.SelectedIndex * 90;
+        _settings.Save();
+    }
+
+    private void UpdateModeUi()
+    {
+        bool connected = _client != null;
+        _hostBox.Enabled = _wifiRadio.Checked && !connected;
+        _portBox.Enabled = !connected;
+        _wifiRadio.Enabled = _usbRadio.Enabled = !connected;
+        _connectButton.Text = connected ? "Desconectar" : "Conectar";
+    }
+
+    // ---------------- Camara virtual ----------------
+
+    private void InitVirtualCamera()
+    {
+        if (!File.Exists(VirtualCamera.BundledDllPath))
+        {
+            SetVcamStatus($"Falta {VirtualCamera.DllName} junto al ejecutable.", error: true);
+            _installButton.Visible = false;
+            _uninstallLink.Visible = false;
+            return;
+        }
+        if (!VirtualCamera.IsOsSupported())
+        {
+            SetVcamStatus("Este Windows no soporta camaras virtuales (se requiere Windows 11).", error: true);
+            _installButton.Visible = false;
+            _uninstallLink.Visible = false;
+            return;
+        }
+
+        var state = VirtualCamera.GetInstallState();
+        _uninstallLink.Visible = state != VirtualCamera.InstallState.NotInstalled;
+        switch (state)
+        {
+            case VirtualCamera.InstallState.NotInstalled:
+                SetVcamStatus("No instalada. Hace falta instalarla una vez (requiere permisos de administrador).", error: true);
+                _installButton.Text = "Instalar camara virtual";
+                _installButton.Visible = true;
+                return;
+            case VirtualCamera.InstallState.Outdated:
+                _installButton.Text = "Actualizar camara virtual";
+                _installButton.Visible = true;
+                break;
+            default:
+                _installButton.Visible = false;
+                break;
+        }
+
+        int hr = VirtualCamera.Start();
+        if (hr < 0)
+        {
+            SetVcamStatus($"No se pudo crear la camara virtual (0x{hr:X8}).", error: true);
+            _installButton.Text = "Reinstalar camara virtual";
+            _installButton.Visible = true;
+        }
+        else
+        {
+            SetVcamStatus($"Activa: elegi \"{VirtualCamera.FriendlyName}\" en Zoom, Teams, Meet, OBS, etc." +
+                          (state == VirtualCamera.InstallState.Outdated ? " (hay una version nueva para instalar)" : ""), error: false);
+        }
+    }
+
+    private void SetVcamStatus(string text, bool error)
+    {
+        _vcamStatus.Text = text;
+        _vcamStatus.ForeColor = error ? Color.Firebrick : Color.SeaGreen;
+    }
+
+    private void InstallOrUpdate()
+    {
+        VirtualCamera.Stop();
+        UseWaitCursor = true;
+        bool ok = VirtualCamera.RunElevated("--install", out var error);
+        UseWaitCursor = false;
+        if (!ok) MessageBox.Show(this, "No se pudo instalar la camara virtual.\n\n" + error, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        InitVirtualCamera();
+    }
+
+    private void Uninstall()
+    {
+        if (MessageBox.Show(this, "¿Desinstalar la camara virtual \"Phone Webcam\"?", Text,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+        VirtualCamera.Stop();
+        if (!VirtualCamera.RunElevated("--uninstall", out var error))
+            MessageBox.Show(this, "No se pudo desinstalar.\n\n" + error, Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        InitVirtualCamera();
+    }
+
+    // ---------------- Conexion ----------------
+
+    private void ToggleConnection()
+    {
+        if (_client != null)
+        {
+            Disconnect();
+            return;
+        }
+
+        bool usb = _usbRadio.Checked;
+        string host = _hostBox.Text.Trim();
+        if (!usb && string.IsNullOrWhiteSpace(host))
+        {
+            MessageBox.Show(this, "Ingresa la IP que muestra la app en el celular.", Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        string? adb = null;
+        if (usb)
+        {
+            adb = Adb.Find(_settings.AdbPath);
+            if (adb == null)
+            {
+                using var dlg = new OpenFileDialog
+                {
+                    Title = "No se encontro adb.exe - seleccionalo (Android platform-tools)",
+                    Filter = "adb.exe|adb.exe",
+                };
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                adb = dlg.FileName;
+                _settings.AdbPath = adb;
+            }
+        }
+
+        SaveSettings();
+        _client = new PhoneClient { UseUsb = usb, Host = host, Port = (int)_portBox.Value, AdbPath = adb };
+        _client.StatusChanged += s => BeginInvokeSafe(() => _connStatus.Text = s);
+        _client.FrameReceived += OnFrame;
+        _client.Start();
+        UpdateModeUi();
+    }
+
+    private void Disconnect()
+    {
+        var c = _client;
+        _client = null;
+        c?.Stop();
+        _connStatus.Text = "Desconectado";
+        var old = _preview.Image;
+        _preview.Image = null;
+        old?.Dispose();
+        UpdateModeUi();
+    }
+
+    // Se ejecuta en el hilo de recepcion.
+    private void OnFrame(byte[] jpeg, int length, int rotation, bool front)
+    {
+        Bitmap canvas;
+        try
+        {
+            canvas = _processor.Process(jpeg, length, rotation);
+            _writer.Write(_processor.Nv12);
+            _lastError = null;
+        }
+        catch (Exception ex)
+        {
+            _lastError = "Error procesando frame: " + ex.Message;
+            return;
+        }
+        Interlocked.Increment(ref _framesThisSecond);
+
+        if (Interlocked.CompareExchange(ref _previewPending, 1, 0) != 0) return;
+        Bitmap small;
+        try
+        {
+            small = new Bitmap(640, 360);
+            using var g = Graphics.FromImage(small);
+            g.InterpolationMode = InterpolationMode.Bilinear;
+            g.DrawImage(canvas, 0, 0, 640, 360);
+        }
+        catch
+        {
+            _previewPending = 0;
+            return;
+        }
+        if (!BeginInvokeSafe(() =>
+            {
+                if (_client != null)
+                {
+                    var old = _preview.Image;
+                    _preview.Image = small;
+                    old?.Dispose();
+                }
+                else
+                {
+                    small.Dispose();
+                }
+                _previewPending = 0;
+            }))
+        {
+            small.Dispose();
+            _previewPending = 0;
+        }
+    }
+
+    private void OnTick()
+    {
+        int fps = Interlocked.Exchange(ref _framesThisSecond, 0);
+        if (_client == null)
+        {
+            _stats.Text = "";
+            return;
+        }
+        var parts = new List<string> { $"{fps} fps" };
+        if (_processor.SourceWidth > 0) parts.Add($"origen {_processor.SourceWidth}x{_processor.SourceHeight}");
+        parts.Add($"salida {FrameProcessor.W}x{FrameProcessor.H}");
+        parts.Add(_writer.IsOpen ? "enviando a la camara virtual" : "esperando que una app abra la camara");
+        _stats.Text = string.Join(" · ", parts) + (_lastError != null ? "\n" + _lastError : "");
+    }
+
+    private bool BeginInvokeSafe(Action a)
+    {
+        if (IsDisposed || !IsHandleCreated) return false;
+        try { BeginInvoke(a); return true; } catch { return false; }
+    }
+
+    private void Shutdown()
+    {
+        SaveSettings();
+        _timer.Stop();
+        _client?.Stop();
+        _client = null;
+        VirtualCamera.Stop();
+        _writer.Dispose();
+        _processor.Dispose();
+    }
+}
