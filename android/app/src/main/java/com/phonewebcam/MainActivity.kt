@@ -4,11 +4,15 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.View
 import android.view.WindowManager
@@ -17,6 +21,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -43,12 +49,14 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         ResolutionOption("1080p", Size(1920, 1080), AspectRatio.RATIO_16_9),
     )
     private val qualities = listOf(60, 75, 85, 95)
+    private val fpsOptions = listOf(15, 24, 30)
 
     private lateinit var previewView: PreviewView
     private lateinit var addressText: TextView
     private lateinit var statusText: TextView
     private lateinit var resolutionButton: Button
     private lateinit var qualityButton: Button
+    private lateinit var fpsButton: Button
     private lateinit var torchButton: Button
     private lateinit var blackout: View
     private lateinit var topPanel: View
@@ -66,6 +74,11 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     private var lensFacing = CameraSelector.LENS_FACING_BACK
     private var resolutionIndex = 1
     private var qualityIndex = 1
+    private var fpsIndex = 2
+    @Volatile private var maxFps = 30
+    @Volatile private var thermalThrottled = false
+    private var lastSentNs = 0L
+    private var blackoutOn = false
     @Volatile private var jpegQuality = 75
     @Volatile private var isFront = false
     private var torchOn = false
@@ -96,7 +109,8 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             lastFrames = frames
             val addr = clientAddress
             statusText.text = if (addr != null) {
-                "PC conectada ($addr) · $fps fps · ${resolutions[resolutionIndex].label}"
+                "PC conectada ($addr) · $fps fps · ${resolutions[resolutionIndex].label}" +
+                    if (thermalThrottled) "\n⚠ Celular caliente: limitado a $THERMAL_FPS fps" else ""
             } else {
                 getString(R.string.waiting)
             }
@@ -115,6 +129,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         statusText = findViewById(R.id.statusText)
         resolutionButton = findViewById(R.id.resolutionButton)
         qualityButton = findViewById(R.id.qualityButton)
+        fpsButton = findViewById(R.id.fpsButton)
         torchButton = findViewById(R.id.torchButton)
         blackout = findViewById(R.id.blackout)
         topPanel = findViewById(R.id.topPanel)
@@ -123,6 +138,8 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         resolutionIndex = prefs.getInt("resolution", 1).coerceIn(0, resolutions.lastIndex)
         qualityIndex = prefs.getInt("quality", 1).coerceIn(0, qualities.lastIndex)
         jpegQuality = qualities[qualityIndex]
+        fpsIndex = prefs.getInt("fps", 2).coerceIn(0, fpsOptions.lastIndex)
+        maxFps = fpsOptions[fpsIndex]
         updateButtons()
 
         findViewById<Button>(R.id.switchButton).setOnClickListener {
@@ -144,6 +161,13 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             savePrefs()
             updateButtons()
         }
+        fpsButton.setOnClickListener {
+            fpsIndex = (fpsIndex + 1) % fpsOptions.size
+            maxFps = fpsOptions[fpsIndex]
+            savePrefs()
+            updateButtons()
+            bindCamera()
+        }
         torchButton.setOnClickListener {
             val cam = camera ?: return@setOnClickListener
             if (!cam.cameraInfo.hasFlashUnit()) {
@@ -163,6 +187,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
 
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
             .registerDisplayListener(displayListener, mainHandler)
+        registerThermalListener()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
@@ -184,6 +209,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     override fun onDestroy() {
         super.onDestroy()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        unregisterThermalListener()
         server.listener = null
         server.stop()
         analysisExecutor.shutdown()
@@ -235,9 +261,12 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             .build()
 
         val rotation = displayRotation()
-        val newPreview = Preview.Builder()
+        val fpsRange = chooseFpsRange(provider, maxFps)
+        // Con la pantalla apagada no se dibuja la vista previa (ahorra GPU y bateria).
+        val newPreview = if (blackoutOn) null else Preview.Builder()
             .setResolutionSelector(selector)
             .setTargetRotation(rotation)
+            .also { applyFpsRange(it, fpsRange) }
             .build()
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
 
@@ -246,11 +275,12 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             .setTargetRotation(rotation)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .also { applyFpsRange(it, fpsRange) }
             .build()
 
         newAnalysis.setAnalyzer(analysisExecutor) { image ->
             try {
-                if (server.hasClient) {
+                if (server.hasClient && shouldSendFrame(image.imageInfo.timestamp)) {
                     val (data, len) = encoder.encode(image, jpegQuality)
                     server.sendFrame(data, len, image.imageInfo.rotationDegrees, isFront)
                 }
@@ -264,7 +294,11 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         try {
             provider.unbindAll()
             val cameraSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            camera = provider.bindToLifecycle(this, cameraSelector, newPreview, newAnalysis)
+            camera = if (newPreview != null) {
+                provider.bindToLifecycle(this, cameraSelector, newPreview, newAnalysis)
+            } else {
+                provider.bindToLifecycle(this, cameraSelector, newAnalysis)
+            }
             preview = newPreview
             analysis = newAnalysis
             torchOn = false
@@ -284,7 +318,59 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         preview?.targetRotation = rotation
     }
 
+    @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
+    private fun <T> applyFpsRange(builder: androidx.camera.core.ExtendableBuilder<T>, range: Range<Int>?) {
+        if (range == null) return
+        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+    }
+
+    /** Limita los fps enviados (config. del usuario y proteccion termica). */
+    private fun shouldSendFrame(timestampNs: Long): Boolean {
+        val fps = if (thermalThrottled) minOf(maxFps, THERMAL_FPS) else maxFps
+        val minInterval = 1_000_000_000L / fps * 9 / 10
+        if (lastSentNs != 0L && timestampNs - lastSentNs in 0 until minInterval) return false
+        lastSentNs = timestampNs
+        return true
+    }
+
+    /** Elige un rango de fps soportado para que el sensor no capture de mas. */
+    private fun chooseFpsRange(provider: ProcessCameraProvider, fps: Int): Range<Int>? = try {
+        val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+        val ranges = provider.getCameraInfo(selector).supportedFrameRateRanges
+        ranges.filter { it.upper == fps }.maxByOrNull { it.lower }
+            ?: ranges.filter { it.upper >= fps }.minByOrNull { it.upper }
+    } catch (e: Exception) {
+        null
+    }
+
+    private var thermalListener: Any? = null
+
+    private fun registerThermalListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val listener = PowerManager.OnThermalStatusChangedListener { status ->
+            val hot = status >= PowerManager.THERMAL_STATUS_MODERATE
+            if (hot != thermalThrottled) {
+                thermalThrottled = hot
+                if (hot) Toast.makeText(this, "Celular caliente: bajando a $THERMAL_FPS fps", Toast.LENGTH_LONG).show()
+            }
+        }
+        pm.addThermalStatusListener(ContextCompat.getMainExecutor(this), listener)
+        thermalListener = listener
+    }
+
+    private fun unregisterThermalListener() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val l = thermalListener as? PowerManager.OnThermalStatusChangedListener ?: return
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).removeThermalStatusListener(l)
+        thermalListener = null
+    }
+
     private fun setBlackout(on: Boolean) {
+        if (blackoutOn != on) {
+            blackoutOn = on
+            bindCamera()
+        }
         blackout.visibility = if (on) View.VISIBLE else View.GONE
         topPanel.visibility = if (on) View.GONE else View.VISIBLE
         val lp = window.attributes
@@ -295,6 +381,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     private fun updateButtons() {
         resolutionButton.text = "Resolución: ${resolutions[resolutionIndex].label}"
         qualityButton.text = "Calidad: ${qualities[qualityIndex]}"
+        fpsButton.text = "FPS: ${fpsOptions[fpsIndex]}"
         torchButton.text = if (torchOn) "Linterna: ON" else getString(R.string.torch)
     }
 
@@ -303,6 +390,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             .putInt("lens", lensFacing)
             .putInt("resolution", resolutionIndex)
             .putInt("quality", qualityIndex)
+            .putInt("fps", fpsIndex)
             .apply()
     }
 
@@ -331,5 +419,6 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     companion object {
         private const val TAG = "PhoneWebcam"
         const val PORT = 4747
+        private const val THERMAL_FPS = 15
     }
 }

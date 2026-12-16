@@ -26,6 +26,12 @@ Probada en **Discord** y **WhatsApp Web**.
 La cámara virtual existe mientras `PhoneWebcam.exe` está abierto. Si el celular se desconecta, la
 cámara muestra barras de color y la app reintenta conectarse sola.
 
+### Segundo plano
+
+Al cerrar o minimizar la ventana, la app queda en la **bandeja del sistema** (junto al reloj) y la
+cámara sigue activa. Desde el ícono podés abrirla, conectar/desconectar, activar **"Iniciar con
+Windows"** o salir. Si la cerraste estando conectada, la próxima vez se reconecta sola.
+
 ### Conexión por USB
 
 Necesita la **depuración USB** activada en el celular (Opciones de desarrollador) y `adb.exe`
@@ -34,8 +40,9 @@ si no lo encuentra te pide que lo selecciones. USB suele dar menos latencia y m�
 
 ### Opciones
 
-- **Celular:** cambiar cámara frontal/trasera, resolución (480p/720p/1080p), calidad JPEG,
-  linterna y "Apagar pantalla" (pone la pantalla en negro para ahorrar batería y seguir transmitiendo).
+- **Celular:** cambiar cámara frontal/trasera, resolución (480p/720p/1080p), FPS (15/24/30), calidad
+  JPEG, linterna y "Apagar pantalla" (pantalla en negro y sin vista previa para ahorrar batería).
+  Si Android avisa que el celular está caliente, baja solo a 15 fps.
   Girá el celular a horizontal para obtener imagen 16:9 sin recorte.
 - **PC:** espejar, recortar para llenar 16:9 (o agregar bandas negras) y rotación extra.
 

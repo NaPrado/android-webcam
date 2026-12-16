@@ -11,6 +11,9 @@ internal sealed class Settings
     public bool Fill { get; set; } = true;
     public int ExtraRotation { get; set; }
     public string? AdbPath { get; set; }
+    /// <summary>Reconectar automaticamente al abrir (queda en true si se cerro estando conectado).</summary>
+    public bool AutoConnect { get; set; }
+    public bool TrayHintShown { get; set; }
 
     private static string FilePath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PhoneWebcam", "settings.json");

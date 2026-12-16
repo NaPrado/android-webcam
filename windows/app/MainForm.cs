@@ -24,6 +24,26 @@ internal sealed class MainForm : Form
     private readonly CheckBox _fillBox = new() { Text = "Recortar para llenar 16:9", AutoSize = true };
     private readonly ComboBox _rotationBox = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 80 };
     private readonly Label _stats = new() { AutoSize = true, ForeColor = SystemColors.GrayText };
+    private readonly CheckBox _startupBox = new() { Text = "Iniciar con Windows (en segundo plano)", AutoSize = true };
+    private readonly Label _bgHint = new()
+    {
+        Text = "Al cerrar esta ventana la app sigue en la bandeja del sistema (junto al reloj).",
+        AutoSize = true,
+        MaximumSize = new Size(300, 0),
+        ForeColor = SystemColors.GrayText,
+    };
+
+    // Bandeja del sistema
+    private readonly NotifyIcon _tray = new();
+    private readonly ToolStripMenuItem _trayConnect = new("Conectar");
+    private readonly ToolStripMenuItem _trayStartup = new("Iniciar con Windows") { CheckOnClick = true };
+    private readonly Icon _iconIdle = AppIcon.Create(false);
+    private readonly Icon _iconActive = AppIcon.Create(true);
+    private bool _exiting;
+    private bool _allowShow;
+    private volatile bool _previewEnabled = true;
+    private int _lastFps;
+    private RegisteredWaitHandle? _showWait;
     private readonly PictureBox _preview = new()
     {
         Dock = DockStyle.Fill,
@@ -36,14 +56,15 @@ internal sealed class MainForm : Form
     private int _previewPending;
     private string? _lastError;
 
-    public MainForm()
+    public MainForm(bool startHidden, EventWaitHandle showEvent)
     {
+        _allowShow = !startHidden;
         Text = "Phone Webcam";
         ClientSize = new Size(1040, 560);
         MinimumSize = new Size(800, 480);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9.5f);
-        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch { }
+        Icon = _iconIdle;
 
         BuildLayout();
         LoadSettingsIntoUi();
@@ -58,8 +79,120 @@ internal sealed class MainForm : Form
         _timer.Tick += (_, _) => OnTick();
         _timer.Start();
 
-        Shown += (_, _) => InitVirtualCamera();
-        FormClosing += (_, _) => Shutdown();
+        _startupBox.Checked = Startup.IsEnabled;
+        _startupBox.CheckedChanged += (_, _) => SetStartup(_startupBox.Checked);
+        BuildTray();
+        FormClosing += OnFormClosing;
+        Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) HideToTray(); };
+        VisibleChanged += (_, _) => _previewEnabled = Visible && WindowState != FormWindowState.Minimized;
+
+        // Otra instancia pidio mostrar la ventana.
+        _showWait = ThreadPool.RegisterWaitForSingleObject(showEvent,
+            (_, _) => BeginInvokeSafe(ShowFromTray), null, Timeout.Infinite, executeOnlyOnce: false);
+
+        InitVirtualCamera();
+    }
+
+    // ---------------- Segundo plano / bandeja ----------------
+
+    private void BuildTray()
+    {
+        var menu = new ContextMenuStrip();
+        var open = new ToolStripMenuItem("Abrir Phone Webcam", null, (_, _) => ShowFromTray())
+        {
+            Font = new Font(menu.Font, FontStyle.Bold),
+        };
+        _trayConnect.Click += (_, _) => ToggleConnection();
+        _trayStartup.Checked = Startup.IsEnabled;
+        _trayStartup.CheckedChanged += (_, _) => SetStartup(_trayStartup.Checked);
+        menu.Items.Add(open);
+        menu.Items.Add(_trayConnect);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_trayStartup);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Salir", null, (_, _) => ExitApp()));
+
+        _tray.Icon = _iconIdle;
+        _tray.Text = "Phone Webcam";
+        _tray.ContextMenuStrip = menu;
+        _tray.Visible = true;
+        _tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowFromTray(); };
+    }
+
+    // Permite arrancar oculto (--minimized) sin que la ventana parpadee.
+    protected override void SetVisibleCore(bool value)
+    {
+        if (!_allowShow)
+        {
+            value = false;
+            if (!IsHandleCreated) CreateHandle();
+        }
+        base.SetVisibleCore(value);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        if (_settings.AutoConnect && _client == null)
+        {
+            BeginInvoke(() => { if (_client == null) ToggleConnection(); });
+        }
+    }
+
+    private void ShowFromTray()
+    {
+        _allowShow = true;
+        Show();
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+        ShowInTaskbar = true;
+        Activate();
+        _previewEnabled = true;
+    }
+
+    private void HideToTray()
+    {
+        Hide();
+        _previewEnabled = false;
+        var old = _preview.Image;
+        _preview.Image = null;
+        old?.Dispose();
+        if (!_settings.TrayHintShown)
+        {
+            _settings.TrayHintShown = true;
+            _settings.Save();
+            _tray.ShowBalloonTip(4000, "Phone Webcam sigue funcionando",
+                "La camara virtual sigue activa. Abri la app o salí desde este icono.", ToolTipIcon.Info);
+        }
+    }
+
+    private void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (!_exiting && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            HideToTray();
+            return;
+        }
+        Shutdown();
+    }
+
+    private void ExitApp()
+    {
+        _exiting = true;
+        Close();
+    }
+
+    private void SetStartup(bool enabled)
+    {
+        try { Startup.Set(enabled); }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "No se pudo cambiar el inicio automatico: " + ex.Message, Text,
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        bool actual = Startup.IsEnabled;
+        if (_startupBox.Checked != actual) _startupBox.Checked = actual;
+        if (_trayStartup.Checked != actual) _trayStartup.Checked = actual;
     }
 
     private void BuildLayout()
@@ -104,6 +237,10 @@ internal sealed class MainForm : Form
         side.Controls.Add(vcamGroup);
         side.Controls.Add(connGroup);
         side.Controls.Add(imgGroup);
+        var genGroup = Group("Segundo plano");
+        genGroup.Controls.Add(_startupBox);
+        genGroup.Controls.Add(_bgHint);
+        side.Controls.Add(genGroup);
         side.Controls.Add(_stats);
 
         Controls.Add(_preview);
@@ -172,6 +309,20 @@ internal sealed class MainForm : Form
         _portBox.Enabled = !connected;
         _wifiRadio.Enabled = _usbRadio.Enabled = !connected;
         _connectButton.Text = connected ? "Desconectar" : "Conectar";
+        _trayConnect.Text = connected ? "Desconectar" : "Conectar";
+        UpdateTray();
+    }
+
+    private void UpdateTray()
+    {
+        bool connected = _client != null;
+        bool streaming = connected && _lastFps > 0;
+        var icon = streaming ? _iconActive : _iconIdle;
+        if (_tray.Icon != icon) { _tray.Icon = icon; Icon = icon; }
+        string text = !connected ? "Phone Webcam - desconectado"
+            : streaming ? $"Phone Webcam - transmitiendo ({_lastFps} fps)"
+            : "Phone Webcam - " + _connStatus.Text;
+        _tray.Text = text.Length > 63 ? text[..63] : text;
     }
 
     // ---------------- Camara virtual ----------------
@@ -286,6 +437,7 @@ internal sealed class MainForm : Form
             }
         }
 
+        _settings.AutoConnect = true;
         SaveSettings();
         _client = new PhoneClient { UseUsb = usb, Host = host, Port = (int)_portBox.Value, AdbPath = adb };
         _client.StatusChanged += s => BeginInvokeSafe(() => _connStatus.Text = s);
@@ -296,6 +448,8 @@ internal sealed class MainForm : Form
 
     private void Disconnect()
     {
+        _settings.AutoConnect = false;
+        _settings.Save();
         var c = _client;
         _client = null;
         c?.Stop();
@@ -323,6 +477,7 @@ internal sealed class MainForm : Form
         }
         Interlocked.Increment(ref _framesThisSecond);
 
+        if (!_previewEnabled) return;
         if (Interlocked.CompareExchange(ref _previewPending, 1, 0) != 0) return;
         Bitmap small;
         try
@@ -360,6 +515,8 @@ internal sealed class MainForm : Form
     private void OnTick()
     {
         int fps = Interlocked.Exchange(ref _framesThisSecond, 0);
+        _lastFps = fps;
+        UpdateTray();
         if (_client == null)
         {
             _stats.Text = "";
@@ -380,7 +537,11 @@ internal sealed class MainForm : Form
 
     private void Shutdown()
     {
+        _settings.AutoConnect = _client != null;
         SaveSettings();
+        _showWait?.Unregister(null);
+        _tray.Visible = false;
+        _tray.Dispose();
         _timer.Stop();
         _client?.Stop();
         _client = null;

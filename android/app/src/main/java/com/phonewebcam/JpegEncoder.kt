@@ -55,6 +55,20 @@ class JpegEncoder {
         val uvPixelStride = u.pixelStride
         val cw = w / 2
         val ch = h / 2
+
+        if (isNv21Memory(u, v)) {
+            // Camino rapido (la mayoria de los celulares): la memoria ya es VUVU...,
+            // asi que se copia cada fila en bloque desde el plano V.
+            var pos = w * h
+            for (row in 0 until ch) {
+                val start = row * uvRowStride
+                vBuf.position(start)
+                vBuf.get(out, pos, minOf(w - 1, vBuf.remaining()))
+                out[pos + w - 1] = uBuf.get(start + w - 2) // ultimo U de la fila
+                pos += w
+            }
+            return
+        }
         val rowLen = (cw - 1) * uvPixelStride + 1
         if (rowU.size < rowLen) {
             rowU = ByteArray(rowLen)
@@ -74,6 +88,24 @@ class JpegEncoder {
                 out[pos++] = rowU[i]
                 i += uvPixelStride
             }
+        }
+    }
+
+    /** True si los planos U y V comparten memoria con orden V,U,V,U (NV21). */
+    private fun isNv21Memory(u: ImageProxy.PlaneProxy, v: ImageProxy.PlaneProxy): Boolean {
+        if (u.pixelStride != 2 || v.pixelStride != 2 || u.rowStride != v.rowStride) return false
+        val ub = u.buffer
+        val vb = v.buffer
+        if (vb.limit() < 2 || ub.limit() < 1) return false
+        return try {
+            val orig = ub.get(0)
+            val probe = (orig.toInt() xor 0xFF).toByte()
+            ub.put(0, probe)
+            val overlaps = vb.get(1) == probe
+            ub.put(0, orig)
+            overlaps
+        } catch (e: java.nio.ReadOnlyBufferException) {
+            false
         }
     }
 
