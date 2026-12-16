@@ -9,6 +9,20 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
+    <!-- En H.264 la camara va directo al encoder y no hay vista previa local -->
+    <TextView
+        android:id="@+id/streamingNotice"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="center"
+        android:gravity="center"
+        android:padding="24dp"
+        android:text="@string/streaming_notice"
+        android:textColor="@android:color/white"
+        android:textSize="16sp"
+        android:lineSpacingExtra="4dp"
+        android:visibility="gone" />
+
     <LinearLayout
         android:id="@+id/topPanel"
         android:layout_width="match_parent"
@@ -66,6 +80,12 @@
 
             <Button
                 android:id="@+id/fpsButton"
+                style="@style/OverlayButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content" />
+
+            <Button
+                android:id="@+id/codecButton"
                 style="@style/OverlayButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content" />

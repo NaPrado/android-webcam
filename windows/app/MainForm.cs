@@ -9,6 +9,9 @@ internal sealed class MainForm : Form
     private readonly FrameProcessor _processor = new();
     private readonly SharedFrameWriter _writer = new();
     private PhoneClient? _client;
+    private H264Decoder? _decoder; // solo se usa en el hilo de recepcion
+    private readonly byte[] _h264Nv12 = new byte[SharedFrameWriter.FrameBytes];
+    private readonly byte[] _h264Preview = new byte[FrameProcessor.W / 2 * FrameProcessor.H / 2 * 4];
 
     // UI
     private readonly Label _vcamStatus = new() { AutoSize = true, MaximumSize = new Size(300, 0) };
@@ -54,6 +57,7 @@ internal sealed class MainForm : Form
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private int _framesThisSecond;
     private int _previewPending;
+    private long _lastPreviewTick;
     private string? _lastError;
 
     public MainForm(bool startHidden, EventWaitHandle showEvent)
@@ -442,6 +446,7 @@ internal sealed class MainForm : Form
         _client = new PhoneClient { UseUsb = usb, Host = host, Port = (int)_portBox.Value, AdbPath = adb };
         _client.StatusChanged += s => BeginInvokeSafe(() => _connStatus.Text = s);
         _client.FrameReceived += OnFrame;
+        _client.Connected += ResetDecoder;
         _client.Start();
         UpdateModeUi();
     }
@@ -453,6 +458,7 @@ internal sealed class MainForm : Form
         var c = _client;
         _client = null;
         c?.Stop();
+        ResetDecoder();
         _connStatus.Text = "Desconectado";
         var old = _preview.Image;
         _preview.Image = null;
@@ -460,14 +466,43 @@ internal sealed class MainForm : Form
         UpdateModeUi();
     }
 
-    // Se ejecuta en el hilo de recepcion.
-    private void OnFrame(byte[] jpeg, int length, int rotation, bool front)
+    // Se ejecuta en el hilo de recepcion: cada conexion nueva empieza con un decodificador limpio.
+    private void ResetDecoder()
     {
-        Bitmap canvas;
+        _decoder?.Dispose();
+        _decoder = null;
+    }
+
+    // Se ejecuta en el hilo de recepcion.
+    private void OnFrame(byte[] data, int length, int rotation, int flags)
+    {
+        Bitmap? canvas = null;
+        // La vista previa se actualiza a ~15 fps como maximo (dibujarla cuesta CPU).
+        long now = Environment.TickCount64;
+        bool wantPreview = _previewEnabled && Volatile.Read(ref _previewPending) == 0 && now - _lastPreviewTick >= 66;
+        if (wantPreview) _lastPreviewTick = now;
         try
         {
-            canvas = _processor.Process(jpeg, length, rotation);
-            _writer.Write(_processor.Nv12);
+            if ((flags & PhoneClient.FlagH264) != 0)
+            {
+                // Todo en C++: decodificar + rotar/espejar/escalar directo a NV12.
+                _decoder ??= new H264Decoder();
+                int rot = rotation + _processor.ExtraRotation;
+                if (!_decoder.Decode(data, length, rot, _processor.Mirror, _processor.Fill,
+                        _h264Nv12, FrameProcessor.W, FrameProcessor.H, wantPreview ? _h264Preview : null,
+                        out int sw, out int sh))
+                {
+                    return; // el decodificador todavia no entrego imagen
+                }
+                _processor.SourceWidth = sw;
+                _processor.SourceHeight = sh;
+                _writer.Write(_h264Nv12);
+            }
+            else
+            {
+                canvas = _processor.ProcessJpeg(data, length, rotation);
+                _writer.Write(_processor.Nv12);
+            }
             _lastError = null;
         }
         catch (Exception ex)
@@ -477,15 +512,26 @@ internal sealed class MainForm : Form
         }
         Interlocked.Increment(ref _framesThisSecond);
 
-        if (!_previewEnabled) return;
+        if (!wantPreview) return;
         if (Interlocked.CompareExchange(ref _previewPending, 1, 0) != 0) return;
         Bitmap small;
         try
         {
-            small = new Bitmap(640, 360);
-            using var g = Graphics.FromImage(small);
-            g.InterpolationMode = InterpolationMode.Bilinear;
-            g.DrawImage(canvas, 0, 0, 640, 360);
+            small = new Bitmap(640, 360, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+            if (canvas != null)
+            {
+                using var g = Graphics.FromImage(small);
+                g.InterpolationMode = InterpolationMode.Bilinear;
+                g.DrawImage(canvas, 0, 0, 640, 360);
+            }
+            else
+            {
+                var bits = small.LockBits(new Rectangle(0, 0, 640, 360),
+                    System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                for (int y = 0; y < 360; y++)
+                    System.Runtime.InteropServices.Marshal.Copy(_h264Preview, y * 640 * 4, bits.Scan0 + y * bits.Stride, 640 * 4);
+                small.UnlockBits(bits);
+            }
         }
         catch
         {
@@ -545,6 +591,7 @@ internal sealed class MainForm : Form
         _timer.Stop();
         _client?.Stop();
         _client = null;
+        ResetDecoder();
         VirtualCamera.Stop();
         _writer.Dispose();
         _processor.Dispose();

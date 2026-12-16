@@ -6,5 +6,6 @@
     <string name="blackout">Apagar pantalla</string>
     <string name="blackout_hint">Transmitiendo… tocá para volver</string>
     <string name="no_permission">Phone Webcam necesita permiso para usar la cámara.</string>
+    <string name="streaming_notice">Transmitiendo en H.264 🎥\nLa vista previa se ve en la PC\n(así el celular trabaja y calienta menos)</string>
     <string name="waiting">Esperando conexión de la PC…</string>
 </resources>

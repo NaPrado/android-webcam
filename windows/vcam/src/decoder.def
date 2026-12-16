@@ -1,0 +1,5 @@
+LIBRARY PhoneWebcamDecoder
+EXPORTS
+    PwcDecoderCreate
+    PwcDecoderDecode
+    PwcDecoderDestroy

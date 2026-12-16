@@ -22,6 +22,11 @@
           Link="PhoneWebcamSource.dll"
           CopyToOutputDirectory="PreserveNewest"
           Condition="Exists('..\vcam\build\Release\PhoneWebcamSource.dll')" />
+    <!-- Decodificador H.264 -->
+    <None Include="..\vcam\build\Release\PhoneWebcamDecoder.dll"
+          Link="PhoneWebcamDecoder.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          Condition="Exists('..\vcam\build\Release\PhoneWebcamDecoder.dll')" />
   </ItemGroup>
 
 </Project>

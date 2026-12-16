@@ -20,8 +20,8 @@ internal sealed class FrameProcessor : IDisposable
     public volatile bool Fill = true;
     public volatile int ExtraRotation; // 0, 90, 180, 270
 
-    public int SourceWidth { get; private set; }
-    public int SourceHeight { get; private set; }
+    public int SourceWidth { get; set; }
+    public int SourceHeight { get; set; }
 
     public FrameProcessor()
     {
@@ -33,39 +33,47 @@ internal sealed class FrameProcessor : IDisposable
         _g.SmoothingMode = SmoothingMode.None;
     }
 
-    /// <summary>Procesa un frame. Devuelve el lienzo compuesto (no hacer Dispose).</summary>
-    public Bitmap Process(byte[] jpeg, int length, int rotation)
+    /// <summary>Procesa un frame JPEG. Devuelve el lienzo compuesto (no hacer Dispose).</summary>
+    public Bitmap ProcessJpeg(byte[] jpeg, int length, int rotation)
     {
         using var ms = new MemoryStream(jpeg, 0, length, writable: false);
         using var img = (Bitmap)Image.FromStream(ms, useEmbeddedColorManagement: false, validateImageData: false);
+        return Process(img, rotation);
+    }
 
+    /// <summary>
+    /// Rota (segun el celular + rotacion extra), espeja y escala la imagen al lienzo de salida
+    /// y la convierte a NV12. No modifica img. Devuelve el lienzo (no hacer Dispose).
+    /// </summary>
+    public Bitmap Process(Bitmap img, int rotation)
+    {
         int rot = ((rotation + ExtraRotation) % 360 + 360) % 360;
-        var rf = rot switch
-        {
-            90 => Mirror ? RotateFlipType.Rotate90FlipX : RotateFlipType.Rotate90FlipNone,
-            180 => Mirror ? RotateFlipType.Rotate180FlipX : RotateFlipType.Rotate180FlipNone,
-            270 => Mirror ? RotateFlipType.Rotate270FlipX : RotateFlipType.Rotate270FlipNone,
-            _ => Mirror ? RotateFlipType.RotateNoneFlipX : RotateFlipType.RotateNoneFlipNone,
-        };
-        if (rf != RotateFlipType.RotateNoneFlipNone) img.RotateFlip(rf);
-
-        SourceWidth = img.Width;
-        SourceHeight = img.Height;
+        bool swap = rot == 90 || rot == 270;
+        int outW = swap ? img.Height : img.Width; // tamano ya rotado
+        int outH = swap ? img.Width : img.Height;
+        SourceWidth = outW;
+        SourceHeight = outH;
 
         float scale = Fill
-            ? Math.Max((float)W / img.Width, (float)H / img.Height)
-            : Math.Min((float)W / img.Width, (float)H / img.Height);
-        float dw = img.Width * scale, dh = img.Height * scale;
-        var dest = new RectangleF((W - dw) / 2f, (H - dh) / 2f, dw, dh);
+            ? Math.Max((float)W / outW, (float)H / outH)
+            : Math.Min((float)W / outW, (float)H / outH);
+        float dw = img.Width * scale, dh = img.Height * scale; // en el espacio de la imagen sin rotar
 
-        if (!Fill || dw < W || dh < H) _g.Clear(Color.Black);
-        _g.DrawImage(img, dest);
+        if (!Fill || outW * scale < W - 0.5f || outH * scale < H - 0.5f) _g.Clear(Color.Black);
+
+        // Orden aplicado a cada punto: rotar -> espejar -> trasladar al centro.
+        _g.ResetTransform();
+        _g.TranslateTransform(W / 2f, H / 2f);
+        if (Mirror) _g.ScaleTransform(-1, 1);
+        if (rot != 0) _g.RotateTransform(rot);
+        _g.DrawImage(img, new RectangleF(-dw / 2f, -dh / 2f, dw, dh));
+        _g.ResetTransform();
 
         ConvertToNv12();
         return _canvas;
     }
 
-    // BGRA -> NV12 (BT.709, rango limitado)
+    // BGRA -> NV12 (BT.601, rango limitado; lo mismo que entrega el celular en H.264)
     private unsafe void ConvertToNv12()
     {
         var data = _canvas.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
@@ -94,16 +102,16 @@ internal sealed class FrameProcessor : IDisposable
                         int b10 = s1[0], g10 = s1[1], r10 = s1[2];
                         int b11 = s1[4], g11 = s1[5], r11 = s1[6];
 
-                        y0[0] = (byte)(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
-                        y0[1] = (byte)(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
-                        y1[0] = (byte)(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
-                        y1[1] = (byte)(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
+                        y0[0] = (byte)(((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16);
+                        y0[1] = (byte)(((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16);
+                        y1[0] = (byte)(((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16);
+                        y1[1] = (byte)(((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16);
 
                         int r = (r00 + r01 + r10 + r11 + 2) >> 2;
                         int g = (g00 + g01 + g10 + g11 + 2) >> 2;
                         int b = (b00 + b01 + b10 + b11 + 2) >> 2;
-                        uv[0] = (byte)(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
-                        uv[1] = (byte)(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+                        uv[0] = (byte)(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                        uv[1] = (byte)(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
 
                         s0 += 8; s1 += 8; y0 += 2; y1 += 2; uv += 2;
                     }

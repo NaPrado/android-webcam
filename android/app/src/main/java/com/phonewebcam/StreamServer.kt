@@ -13,7 +13,8 @@ import java.net.SocketException
  * Servidor TCP que envia frames JPEG a la app de Windows (un cliente a la vez).
  *
  * Protocolo (big-endian), por frame:
- *   "PWC1" | uint32 largo JPEG | uint16 rotacion | uint8 flags (bit0 = camara frontal) | uint8 reservado | JPEG
+ *   "PWC1" | uint32 largo | uint16 rotacion | uint8 flags | uint8 reservado | datos
+ * flags: bit0 = camara frontal, bit1 = H.264 Annex-B (si no, JPEG), bit2 = keyframe
  */
 class StreamServer(private val port: Int) {
 
@@ -31,6 +32,10 @@ class StreamServer(private val port: Int) {
     @Volatile private var running = false
 
     @Volatile var framesSent = 0L
+        private set
+
+    /** Se incrementa con cada cliente nuevo (para pedir un keyframe H.264). */
+    @Volatile var clientGeneration = 0
         private set
 
     val hasClient: Boolean get() = synchronized(lock) { out != null }
@@ -68,6 +73,7 @@ class StreamServer(private val port: Int) {
                         closeClientLocked()
                         client = s
                         out = BufferedOutputStream(s.getOutputStream(), 256 * 1024)
+                        clientGeneration++
                     }
                     listener?.onClientChanged(s.inetAddress?.hostAddress)
                 }
@@ -87,7 +93,7 @@ class StreamServer(private val port: Int) {
     private val header = ByteArray(12)
 
     /** Envia un frame. Bloquea hasta escribirlo (da contrapresion al encoder). */
-    fun sendFrame(jpeg: ByteArray, length: Int, rotation: Int, frontCamera: Boolean) {
+    fun sendFrame(jpeg: ByteArray, length: Int, rotation: Int, flags: Int) {
         var disconnected = false
         synchronized(lock) {
             val o = out ?: return
@@ -101,7 +107,7 @@ class StreamServer(private val port: Int) {
             header[7] = length.toByte()
             header[8] = (rotation ushr 8).toByte()
             header[9] = rotation.toByte()
-            header[10] = if (frontCamera) 1 else 0
+            header[10] = flags.toByte()
             header[11] = 0
             try {
                 o.write(header)
@@ -128,5 +134,8 @@ class StreamServer(private val port: Int) {
 
     companion object {
         private const val TAG = "StreamServer"
+        const val FLAG_FRONT = 1
+        const val FLAG_H264 = 2
+        const val FLAG_KEYFRAME = 4
     }
 }

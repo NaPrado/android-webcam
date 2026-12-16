@@ -6,7 +6,8 @@ namespace PhoneWebcam;
 /// <summary>
 /// Se conecta al servidor del celular y recibe frames.
 /// Protocolo (big-endian), por frame:
-///   "PWC1" | uint32 largo JPEG | uint16 rotacion (grados) | uint8 flags (bit0 = camara frontal) | uint8 reservado | JPEG
+///   "PWC1" | uint32 largo | uint16 rotacion (grados) | uint8 flags | uint8 reservado | datos
+/// flags: bit0 = camara frontal, bit1 = H.264 Annex-B (si no, JPEG), bit2 = keyframe
 /// </summary>
 internal sealed class PhoneClient
 {
@@ -14,9 +15,13 @@ internal sealed class PhoneClient
     private const int HeaderSize = 12;
     private const int MaxFrame = 16 * 1024 * 1024;
 
-    public delegate void FrameHandler(byte[] jpeg, int length, int rotation, bool frontCamera);
+    public const int FlagFront = 1, FlagH264 = 2, FlagKeyFrame = 4;
+
+    public delegate void FrameHandler(byte[] data, int length, int rotation, int flags);
 
     public event FrameHandler? FrameReceived;
+    /// <summary>Se dispara (en el hilo de recepcion) al iniciar cada conexion nueva.</summary>
+    public event Action? Connected;
     public event Action<string>? StatusChanged;
 
     private CancellationTokenSource? _cts;
@@ -81,6 +86,7 @@ internal sealed class PhoneClient
                 _client.ReceiveTimeout = 5000;
                 using var stream = _client.GetStream();
                 bool announced = false;
+                Connected?.Invoke();
 
                 while (!ct.IsCancellationRequested)
                 {
@@ -90,17 +96,18 @@ internal sealed class PhoneClient
 
                     int len = (int)BinaryPrimitives.ReadUInt32BigEndian(header.AsSpan(4));
                     int rotation = BinaryPrimitives.ReadUInt16BigEndian(header.AsSpan(8));
-                    bool front = (header[10] & 1) != 0;
+                    int flags = header[10];
                     if (len <= 0 || len > MaxFrame) throw new InvalidDataException("Tamano de frame invalido");
                     if (buffer.Length < len) buffer = new byte[Math.Max(len, buffer.Length * 2)];
                     stream.ReadExactly(buffer, 0, len);
 
                     if (!announced)
                     {
-                        StatusChanged?.Invoke($"Conectado a {(UseUsb ? "USB" : host)}");
+                        StatusChanged?.Invoke($"Conectado a {(UseUsb ? "USB" : host)}" +
+                            ((flags & FlagH264) != 0 ? " (H.264)" : " (JPEG)"));
                         announced = true;
                     }
-                    FrameReceived?.Invoke(buffer, len, rotation, front);
+                    FrameReceived?.Invoke(buffer, len, rotation, flags);
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)

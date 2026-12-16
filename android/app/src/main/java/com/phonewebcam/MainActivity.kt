@@ -28,6 +28,8 @@ import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -50,6 +52,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     )
     private val qualities = listOf(60, 75, 85, 95)
     private val fpsOptions = listOf(15, 24, 30)
+    private val codecNames = listOf("H.264", "JPEG")
 
     private lateinit var previewView: PreviewView
     private lateinit var addressText: TextView
@@ -57,9 +60,11 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     private lateinit var resolutionButton: Button
     private lateinit var qualityButton: Button
     private lateinit var fpsButton: Button
+    private lateinit var codecButton: Button
     private lateinit var torchButton: Button
     private lateinit var blackout: View
     private lateinit var topPanel: View
+    private lateinit var streamingNotice: View
 
     private val server = StreamServer(PORT)
     private val encoder = JpegEncoder()
@@ -79,6 +84,14 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
     @Volatile private var thermalThrottled = false
     private var lastSentNs = 0L
     private var blackoutOn = false
+
+    // H.264 por Surface (h264 y h264Generation se usan solo en el hilo principal)
+    @Volatile private var useH264 = true
+    private var h264: H264Encoder? = null
+    private var h264Generation = -1
+    @Volatile private var waitingKeyFrame = true
+    @Volatile private var currentRotation = 0
+    @Volatile private var currentFlags = 0
     @Volatile private var jpegQuality = 75
     @Volatile private var isFront = false
     private var torchOn = false
@@ -130,9 +143,11 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         resolutionButton = findViewById(R.id.resolutionButton)
         qualityButton = findViewById(R.id.qualityButton)
         fpsButton = findViewById(R.id.fpsButton)
+        codecButton = findViewById(R.id.codecButton)
         torchButton = findViewById(R.id.torchButton)
         blackout = findViewById(R.id.blackout)
         topPanel = findViewById(R.id.topPanel)
+        streamingNotice = findViewById(R.id.streamingNotice)
 
         lensFacing = prefs.getInt("lens", CameraSelector.LENS_FACING_BACK)
         resolutionIndex = prefs.getInt("resolution", 1).coerceIn(0, resolutions.lastIndex)
@@ -140,6 +155,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         jpegQuality = qualities[qualityIndex]
         fpsIndex = prefs.getInt("fps", 2).coerceIn(0, fpsOptions.lastIndex)
         maxFps = fpsOptions[fpsIndex]
+        useH264 = prefs.getBoolean("h264", true)
         updateButtons()
 
         findViewById<Button>(R.id.switchButton).setOnClickListener {
@@ -164,6 +180,12 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         fpsButton.setOnClickListener {
             fpsIndex = (fpsIndex + 1) % fpsOptions.size
             maxFps = fpsOptions[fpsIndex]
+            savePrefs()
+            updateButtons()
+            bindCamera()
+        }
+        codecButton.setOnClickListener {
+            useH264 = !useH264
             savePrefs()
             updateButtons()
             bindCamera()
@@ -224,6 +246,33 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         clientAddress = address
         mainHandler.post {
             if (address != null) Toast.makeText(this, "PC conectada", Toast.LENGTH_SHORT).show()
+            onStreamingStateChanged()
+        }
+    }
+
+    /** Casos de uso vinculados a la camara. */
+    private enum class Mode { PREVIEW_ONLY, H264_SURFACE, JPEG }
+    private var boundMode: Mode? = null
+    private var boundFps = 0
+
+    private fun desiredMode(): Mode = when {
+        !useH264 -> Mode.JPEG
+        server.hasClient -> Mode.H264_SURFACE
+        else -> Mode.PREVIEW_ONLY
+    }
+
+    private fun effectiveFps(): Int = if (thermalThrottled) minOf(maxFps, THERMAL_FPS) else maxFps
+
+    /** Revincula la camara si cambio el modo (PC conectada/desconectada, codec, fps). */
+    private fun onStreamingStateChanged() {
+        val mode = desiredMode()
+        if (mode != boundMode || effectiveFps() != boundFps) {
+            bindCamera()
+        } else if (mode == Mode.H264_SURFACE && h264Generation != server.clientGeneration) {
+            // Se conecto otra PC con el encoder andando: necesita un keyframe.
+            h264Generation = server.clientGeneration
+            waitingKeyFrame = true
+            h264?.requestKeyFrame()
         }
     }
 
@@ -251,6 +300,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         }
         if (lensFacing !in available) lensFacing = available.first()
         isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
+        currentFlags = if (isFront) StreamServer.FLAG_FRONT else 0
 
         val option = resolutions[resolutionIndex]
         val selector = ResolutionSelector.Builder()
@@ -260,52 +310,110 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             )
             .build()
 
+        val mode = desiredMode()
+        val fps = effectiveFps()
         val rotation = displayRotation()
-        val fpsRange = chooseFpsRange(provider, maxFps)
-        // Con la pantalla apagada no se dibuja la vista previa (ahorra GPU y bateria).
-        val newPreview = if (blackoutOn) null else Preview.Builder()
-            .setResolutionSelector(selector)
-            .setTargetRotation(rotation)
-            .also { applyFpsRange(it, fpsRange) }
-            .build()
-            .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+        val fpsRange = chooseFpsRange(provider, fps)
+        val useCases = mutableListOf<UseCase>()
+        var newPreview: Preview? = null
+        var newAnalysis: ImageAnalysis? = null
 
-        val newAnalysis = ImageAnalysis.Builder()
-            .setResolutionSelector(selector)
-            .setTargetRotation(rotation)
-            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-            .also { applyFpsRange(it, fpsRange) }
-            .build()
-
-        newAnalysis.setAnalyzer(analysisExecutor) { image ->
-            try {
-                if (server.hasClient && shouldSendFrame(image.imageInfo.timestamp)) {
-                    val (data, len) = encoder.encode(image, jpegQuality)
-                    server.sendFrame(data, len, image.imageInfo.rotationDegrees, isFront)
+        if (mode == Mode.H264_SURFACE) {
+            // La camara escribe directo en la Surface del encoder (sin copias por CPU).
+            newPreview = Preview.Builder()
+                .setResolutionSelector(selector)
+                .setTargetRotation(rotation)
+                .also { applyFpsRange(it, fpsRange) }
+                .build()
+                .also { p -> p.setSurfaceProvider(ContextCompat.getMainExecutor(this)) { provideEncoderSurface(it, fps) } }
+            useCases += newPreview
+        } else {
+            // Con la pantalla apagada no se dibuja la vista previa (ahorra GPU y bateria).
+            if (!blackoutOn) {
+                newPreview = Preview.Builder()
+                    .setResolutionSelector(selector)
+                    .setTargetRotation(rotation)
+                    .also { applyFpsRange(it, fpsRange) }
+                    .build()
+                    .also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                useCases += newPreview
+            }
+            if (mode == Mode.JPEG) {
+                newAnalysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(selector)
+                    .setTargetRotation(rotation)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .also { applyFpsRange(it, fpsRange) }
+                    .build()
+                newAnalysis.setAnalyzer(analysisExecutor) { image ->
+                    try {
+                        if (server.hasClient && shouldSendFrame(image.imageInfo.timestamp)) {
+                            val (data, len) = encoder.encode(image, jpegQuality)
+                            server.sendFrame(data, len, image.imageInfo.rotationDegrees, currentFlags)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Error codificando frame", e)
+                    } finally {
+                        image.close()
+                    }
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "Error codificando frame", e)
-            } finally {
-                image.close()
+                useCases += newAnalysis
             }
         }
 
         try {
             provider.unbindAll()
-            val cameraSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
-            camera = if (newPreview != null) {
-                provider.bindToLifecycle(this, cameraSelector, newPreview, newAnalysis)
+            camera = if (useCases.isEmpty()) {
+                null // pantalla apagada y sin PC: la camara queda apagada
             } else {
-                provider.bindToLifecycle(this, cameraSelector, newAnalysis)
+                val cameraSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                provider.bindToLifecycle(this, cameraSelector, *useCases.toTypedArray())
             }
             preview = newPreview
             analysis = newAnalysis
+            boundMode = mode
+            boundFps = fps
+            streamingNotice.visibility = if (mode == Mode.H264_SURFACE && !blackoutOn) View.VISIBLE else View.GONE
+            // Sin vista previa local en H.264: ocultarla para que no quede un frame congelado.
+            previewView.visibility = if (mode == Mode.H264_SURFACE) View.INVISIBLE else View.VISIBLE
             torchOn = false
             updateButtons()
         } catch (e: Exception) {
             Log.e(TAG, "No se pudo iniciar la cámara", e)
             statusText.text = "Error al iniciar la cámara: ${e.message}"
+        }
+    }
+
+    /** Crea el encoder H.264 con el tamano que eligio CameraX y le da su Surface a la camara. */
+    private fun provideEncoderSurface(request: SurfaceRequest, fps: Int) {
+        val size = request.resolution
+        val enc = try {
+            H264Encoder(size.width, size.height, fps) { data, len, key ->
+                if (waitingKeyFrame && !key) return@H264Encoder
+                waitingKeyFrame = false
+                val flags = currentFlags or StreamServer.FLAG_H264 or (if (key) StreamServer.FLAG_KEYFRAME else 0)
+                server.sendFrame(data, len, currentRotation, flags)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "No se pudo crear el encoder H.264, usando JPEG", e)
+            request.willNotProvideSurface()
+            useH264 = false
+            savePrefs()
+            updateButtons()
+            Toast.makeText(this, "H.264 no disponible en este celular: usando JPEG", Toast.LENGTH_LONG).show()
+            mainHandler.post { bindCamera() }
+            return
+        }
+        h264 = enc
+        h264Generation = server.clientGeneration
+        waitingKeyFrame = true
+        val main = ContextCompat.getMainExecutor(this)
+        request.setTransformationInfoListener(main) { info -> currentRotation = info.rotationDegrees }
+        request.provideSurface(enc.inputSurface, main) {
+            // La camara ya no usa la Surface: ahora si se puede liberar el encoder.
+            enc.release()
+            if (h264 === enc) h264 = null
         }
     }
 
@@ -353,6 +461,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             if (hot != thermalThrottled) {
                 thermalThrottled = hot
                 if (hot) Toast.makeText(this, "Celular caliente: bajando a $THERMAL_FPS fps", Toast.LENGTH_LONG).show()
+                onStreamingStateChanged()
             }
         }
         pm.addThermalStatusListener(ContextCompat.getMainExecutor(this), listener)
@@ -382,6 +491,8 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
         resolutionButton.text = "Resolución: ${resolutions[resolutionIndex].label}"
         qualityButton.text = "Calidad: ${qualities[qualityIndex]}"
         fpsButton.text = "FPS: ${fpsOptions[fpsIndex]}"
+        codecButton.text = "Códec: ${if (useH264) codecNames[0] else codecNames[1]}"
+        qualityButton.visibility = if (useH264) View.GONE else View.VISIBLE
         torchButton.text = if (torchOn) "Linterna: ON" else getString(R.string.torch)
     }
 
@@ -391,6 +502,7 @@ class MainActivity : ComponentActivity(), StreamServer.Listener {
             .putInt("resolution", resolutionIndex)
             .putInt("quality", qualityIndex)
             .putInt("fps", fpsIndex)
+            .putBoolean("h264", useH264)
             .apply()
     }
 
